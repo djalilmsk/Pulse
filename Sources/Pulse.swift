@@ -100,7 +100,12 @@ struct Profile: Identifiable, Sendable, Equatable {
     let creditExpiresAt: Date?
     let codexConfig: T3.Config.Codex?
     let usesDefaultMuseCLI: Bool
+    let antigravityTokenFile: URL?
     let reading: Snapshot?
+
+    var usesDefaultAntigravityCLI: Bool {
+        driver == "antigravity" && antigravityTokenFile == nil && reading == nil
+    }
 
     var accountTint: Color {
         if let hex = accent,
@@ -113,27 +118,66 @@ struct Profile: Identifiable, Sendable, Equatable {
 }
 
 enum QuotaCLI {
-    static func read(email: String? = nil) throws -> Snapshot {
+    private struct SignIn: Decodable {
+        let id_token_email: String
+    }
+
+    static func signInEmail(at file: URL) -> String? {
+        (try? Data(contentsOf: file)).flatMap(signInEmail(in:))
+    }
+
+    private static func signInEmail(in data: Data) -> String? {
+        guard let signIn = try? JSONDecoder().decode(SignIn.self, from: data),
+              !signIn.id_token_email.isEmpty else { return nil }
+        return signIn.id_token_email
+    }
+
+    static func read(_ profile: Profile) throws -> Snapshot {
         let env = ProcessInfo.processInfo.environment
-        let home = FileManager.default.homeDirectoryForCurrentUser
+        let files = FileManager.default
+        let home = files.homeDirectoryForCurrentUser
         let paths = [home.appendingPathComponent(".local/bin").path, "/opt/homebrew/bin", "/usr/local/bin"]
             + (env["PATH"] ?? "").split(separator: ":").map(String.init)
-        guard let executable = paths.map({ $0 + "/agy" }).first(where: FileManager.default.isExecutableFile(atPath:)) else {
+        guard let executable = paths.map({ $0 + "/agy" }).first(where: files.isExecutableFile(atPath:)) else {
             throw Failure("Antigravity CLI is missing. Install agy and sign in first.")
+        }
+
+        let scratch = files.temporaryDirectory.appendingPathComponent("pulse-agy-" + UUID().uuidString)
+        try files.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: scratch) }
+
+        var environment = env
+        environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        for key in ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_ACP_FORCE_FILE_STORAGE", "GEMINI_HOME",
+                    "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
+            environment.removeValue(forKey: key)
+        }
+        var arguments = ["--print", "/usage", "--output-format", "json", "--print-timeout", "12s"]
+        var email = ""
+        if let tokenFile = profile.antigravityTokenFile {
+            guard let token = try? Data(contentsOf: tokenFile), let identity = signInEmail(in: token) else {
+                throw Failure("No readable Google sign-in for this T3 profile.")
+            }
+            guard profile.email?.caseInsensitiveCompare(identity) == .orderedSame else {
+                throw Failure("The T3 Google sign-in changed. Refresh to try again.")
+            }
+            let cliData = scratch.appendingPathComponent("antigravity-cli")
+            try files.createDirectory(at: cliData, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            // Keep any updates agy makes to the credentials inside the temporary profile.
+            let copy = cliData.appendingPathComponent(tokenFile.lastPathComponent)
+            guard files.createFile(atPath: copy.path, contents: token, attributes: [.posixPermissions: 0o600]) else {
+                throw Failure("Couldn’t prepare the isolated Antigravity sign-in.")
+            }
+            arguments += ["--gemini_dir", scratch.path, "--app_data_dir", "antigravity-cli"]
+            environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+            email = identity
         }
 
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = [
-            "--print", "/usage", "--output-format", "json", "--print-timeout", "12s",
-        ]
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
-        var environment = env
-        environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        for key in ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
-            environment.removeValue(forKey: key)
-        }
+        process.arguments = arguments
+        process.currentDirectoryURL = scratch
         process.environment = environment
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
@@ -147,7 +191,9 @@ enum QuotaCLI {
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw Failure("agy couldn’t read quota. Sign in with agy first.")
+            throw Failure(profile.antigravityTokenFile == nil
+                ? "agy couldn’t read quota. Sign in with agy first."
+                : "agy couldn’t read quota using this T3 sign-in.")
         }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -157,7 +203,7 @@ enum QuotaCLI {
               report.command.data.groups.flatMap(\.buckets).allSatisfy({ (0...1).contains($0.remainingFraction) }) else {
             throw Failure("agy didn’t return a recognized quota report.")
         }
-        return Snapshot(email: email ?? "", captured: Date(), groups: report.command.data.groups)
+        return Snapshot(email: email, captured: Date(), groups: report.command.data.groups)
     }
 
     struct Failure: LocalizedError {
@@ -361,15 +407,34 @@ enum T3 {
     }
 
     static func profiles() throws -> [Profile] {
+        try inventory().profiles
+    }
+
+    static func inventory(at root: URL = T3.root) throws -> (profiles: [Profile], watchedFiles: [URL]) {
         let decoder = JSONDecoder()
-        let settings = try decoder.decode(Settings.self, from: Data(contentsOf: root.appendingPathComponent("userdata/settings.json")))
-        let discovered: [Profile] = settings.providerInstances.compactMap { id, config in
+        let settingsFile = root.appendingPathComponent("userdata/settings.json")
+        let settings = try decoder.decode(Settings.self, from: Data(contentsOf: settingsFile))
+        var watchedFiles = [settingsFile]
+        var needsAntigravityKeychain = false
+        var profiles: [Profile] = settings.providerInstances.compactMap { id, config in
             guard config.enabled != false, !id.contains("/"), id != ".", id != ".." else { return nil }
             let url = root.appendingPathComponent("caches").appendingPathComponent(id + ".json")
+            watchedFiles.append(url)
             let candidate = (try? Data(contentsOf: url)).flatMap { try? decoder.decode(Cache.self, from: $0) }
             let cache = candidate?.instanceId == id ? candidate : nil
             guard config.enabled == true || cache?.enabled != false else { return nil }
-            let limits = cache?.usageLimits
+
+            var tokenFile: URL?
+            if config.driver == "antigravity" {
+                let hash = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+                let path = root.appendingPathComponent("userdata/providers/antigravity")
+                    .appendingPathComponent(hash).appendingPathComponent("antigravity-acp/antigravity-oauth-token")
+                watchedFiles.append(path)
+                if FileManager.default.fileExists(atPath: path.path) { tokenFile = path }
+            }
+            let fileEmail = tokenFile.flatMap(QuotaCLI.signInEmail(at:))
+            let cacheMatchesSignIn = fileEmail.map { cache?.auth?.email?.caseInsensitiveCompare($0) == .orderedSame } ?? true
+            let limits = cacheMatchesSignIn ? cache?.usageLimits : nil
             let buckets = (limits?.windows ?? []).compactMap { window -> Bucket? in
                 guard (0...100).contains(window.usedPercent) else { return nil }
                 let name = switch window.kind {
@@ -386,23 +451,25 @@ enum T3 {
                 return Snapshot(email: cache?.auth?.email ?? "", captured: date,
                                 groups: [QuotaGroup(name: "Subscription", buckets: buckets)])
             }
+            if config.driver == "antigravity", tokenFile == nil, reading == nil {
+                needsAntigravityKeychain = true
+                return nil
+            }
             return Profile(id: id, driver: config.driver, name: config.displayName ?? cache?.displayName ?? providerName(config.driver),
-                           accent: config.accentColor ?? cache?.accentColor, email: cache?.auth?.email,
-                           plan: cache?.auth?.label, credits: limits?.resetCredits?.availableCount,
+                           accent: config.accentColor ?? cache?.accentColor, email: fileEmail ?? cache?.auth?.email,
+                           plan: cacheMatchesSignIn ? cache?.auth?.label : nil, credits: limits?.resetCredits?.availableCount,
                            creditExpiresAt: limits?.resetCredits?.nextExpiresAt.flatMap(parseDate),
                            codexConfig: config.config, usesDefaultMuseCLI: id == "muse" && config.usesDefaultMuseCLI,
-                           reading: reading)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        let uncachedAntigravity = discovered.filter { $0.driver == "antigravity" && $0.reading == nil }
-        guard uncachedAntigravity.count > 1, let first = uncachedAntigravity.first else {
-            return discovered
+                           antigravityTokenFile: tokenFile, reading: reading)
         }
-        let collapsed = Profile(id: "antigravity", driver: "antigravity", name: "Antigravity",
-                                accent: first.accent, email: nil, plan: first.plan,
-                                credits: nil, creditExpiresAt: nil, codexConfig: nil,
-                                usesDefaultMuseCLI: false, reading: nil)
-        return (discovered.filter { !($0.driver == "antigravity" && $0.reading == nil) } + [collapsed])
-            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        if needsAntigravityKeychain {
+            let keychainID = profiles.contains { $0.id == "antigravity" } ? "antigravity/keychain" : "antigravity"
+            profiles.append(Profile(id: keychainID, driver: "antigravity", name: "Antigravity (Keychain)",
+                                    accent: nil, email: nil, plan: nil, credits: nil, creditExpiresAt: nil,
+                                    codexConfig: nil, usesDefaultMuseCLI: false, antigravityTokenFile: nil, reading: nil))
+        }
+        profiles.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return (profiles, watchedFiles)
     }
 
     static func providerName(_ driver: String) -> String {
@@ -2372,19 +2439,21 @@ final class DashboardState: ObservableObject {
     }
 
     func readInventory() {
-        guard let inventory = try? T3.profiles() else {
+        guard let inventory = try? T3.inventory() else {
             if !inventoryError { inventoryError = true }
             return
         }
         if inventoryError { inventoryError = false }
-        alerts.removeMissingAccounts(Set(inventory.map(\.id)))
-        guard inventory != profiles else { return }
-        if inventory.map(\.id) != profiles.map(\.id) {
-            watchedFiles = [T3.root.appendingPathComponent("userdata/settings.json")] + inventory.map {
-                T3.root.appendingPathComponent("caches").appendingPathComponent($0.id + ".json")
+        watchedFiles = inventory.watchedFiles
+        alerts.removeMissingAccounts(Set(inventory.profiles.map(\.id)))
+        guard inventory.profiles != profiles else { return }
+        for profile in inventory.profiles where profile.driver == "antigravity" {
+            let previous = profiles.first { $0.id == profile.id }
+            if previous?.email != profile.email || previous?.antigravityTokenFile != profile.antigravityTokenFile {
+                errors[profile.id] = nil
             }
         }
-        profiles = inventory
+        profiles = inventory.profiles
     }
 
     func menuSummary(at now: Date) -> [MenuQuota] {
@@ -2416,7 +2485,7 @@ final class DashboardState: ObservableObject {
 
     func reading(_ profile: Profile) -> Snapshot? {
         guard let live = snapshots[profile.id],
-              let email = profile.email ?? (profile.usesDefaultMuseCLI || profile.driver == "antigravity" ? "" : nil),
+              let email = profile.email ?? (profile.usesDefaultMuseCLI || profile.usesDefaultAntigravityCLI ? "" : nil),
               email.caseInsensitiveCompare(live.email) == .orderedSame else {
             return profile.reading
         }
@@ -2463,7 +2532,7 @@ final class DashboardState: ObservableObject {
     func refresh(reloadInventory: Bool = true, includeCodex: Bool = true) async {
         guard pending.isEmpty, !refreshingT3Providers else { return }
         if reloadInventory { readInventory() }
-        let cliProfiles = Array(profiles.filter { $0.driver == "antigravity" && $0.reading == nil }.prefix(1))
+        let cliProfiles = profiles.filter { $0.driver == "antigravity" && $0.reading == nil }
         let codexProfiles = includeCodex ? profiles.filter { $0.driver == "codex" && $0.email != nil } : []
         if !codexProfiles.isEmpty { lastCodexAttempt = .now }
         let t3Profiles = profiles.filter { $0.driver != "codex" && $0.driver != "antigravity" }
@@ -2486,10 +2555,12 @@ final class DashboardState: ObservableObject {
                     await self?.finishT3Refresh(ids: fallback, refreshed: refreshed)
                 }
             }
-            if let profile = cliProfiles.first {
+            if !cliProfiles.isEmpty {
                 group.addTask { [weak self] in
-                    let result = Result { try QuotaCLI.read(email: profile.email) }
-                    await self?.record(profile.id, result: result)
+                    for profile in cliProfiles {
+                        let result = Result { try QuotaCLI.read(profile) }
+                        await self?.record(profile.id, result: result)
+                    }
                 }
             }
             for lane in 0..<min(2, codexProfiles.count) {

@@ -2846,7 +2846,7 @@ final class DashboardState: ObservableObject {
 
 struct QuotaRows: Layout {
     private let minimumWidth: CGFloat = 144
-    private let maximumColumns = 5
+    var maximumColumns = 5
     private let spacing: CGFloat = 7
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -3219,7 +3219,36 @@ func countdown(_ date: Date, _ now: Date) -> String {
     return "\(minutes)m"
 }
 
-private let dashboardWidth: CGFloat = 980
+private enum DashboardWindowMode: String, CaseIterable {
+    static let preferenceKey = "pulseDashboardWindowMode"
+    static let minimumSize = NSSize(width: 560, height: 430)
+
+    case standard = "Default"
+    case large = "Large"
+    case flexible = "Flexible"
+
+    var presetSize: NSSize {
+        switch self {
+        case .standard, .flexible: NSSize(width: 980, height: 700)
+        case .large: NSSize(width: 1420, height: 820)
+        }
+    }
+
+    var maximumColumns: Int {
+        switch self {
+        case .standard: 5
+        case .large, .flexible: 8
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .standard: "Original width. Drag to adjust the height."
+        case .large: "Room for eight accounts per row on wide screens. Drag to adjust the height."
+        case .flexible: "Drag to adjust the width and height."
+        }
+    }
+}
 private let dashboardInset: CGFloat = 22
 private let dashboardToolbarHeight: CGFloat = 44
 private let dashboardSurface = Color(white: 0.06)
@@ -3243,6 +3272,7 @@ struct Dashboard: View {
     var isEmbeddedOverlay = false
     var dismissOverlay: (() -> Void)?
     @AppStorage("showAntigravitySharedModels") private var sharedModelsExpanded = false
+    @AppStorage(DashboardWindowMode.preferenceKey) private var windowMode = DashboardWindowMode.standard
     @State private var layoutOptions = false
 
 
@@ -3261,9 +3291,7 @@ struct Dashboard: View {
         .background(dashboardSurface)
         .foregroundStyle(.white)
         .preferredColorScheme(.dark)
-        .frame(width: isEmbeddedOverlay ? nil : dashboardWidth)
-        .frame(maxWidth: isEmbeddedOverlay ? .infinity : nil,
-               minHeight: isEmbeddedOverlay ? 0 : 430, maxHeight: .infinity)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func dashboardScroll(now: Date) -> some View {
@@ -3442,7 +3470,7 @@ struct Dashboard: View {
             .accessibilityLabel("Customize layout")
             .help("Customize layout")
             .popover(isPresented: $layoutOptions, arrowEdge: .bottom) {
-                ProviderLayoutOptions(state: state)
+                ProviderLayoutOptions(state: state, showsWindowMode: !isEmbeddedOverlay)
             }
             Button {
                 showingAbout = true
@@ -3747,7 +3775,7 @@ struct Dashboard: View {
             .font(.caption).foregroundStyle(.secondary)
             .frame(width: 132, alignment: .leading)
             .help("Equal-weight average across \(available.count) reporting accounts. Matching emails count once. Windows past their reported reset are excluded.")
-            QuotaRows {
+            QuotaRows(maximumColumns: isEmbeddedOverlay ? 5 : windowMode.maximumColumns) {
                 ForEach(readings, id: \.0.id) { profile, snapshot, bucket in
                     let alertKey = QuotaWindowKey(profileID: profile.id, group: group, windowID: window ?? "")
                     QuotaTile(alerts: state.alerts, state: state,
@@ -3765,13 +3793,33 @@ struct Dashboard: View {
 }
 
 private struct WindowDefaults: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView { SizingView() }
-    func updateNSView(_ view: NSView, context: Context) {}
+    let mode: DashboardWindowMode
 
-    private final class SizingView: NSView {
+    func makeNSView(context: Context) -> SizingView {
+        let view = SizingView()
+        view.setMode(mode)
+        return view
+    }
+
+    func updateNSView(_ view: SizingView, context: Context) {
+        view.setMode(mode)
+    }
+
+    final class SizingView: NSView {
         private weak var configuredWindow: NSWindow?
         private var chromeObservers: [NSObjectProtocol] = []
         private var alignmentQueued = false
+        private var mode = DashboardWindowMode.standard
+        private var appliedMode: DashboardWindowMode?
+
+        func setMode(_ selection: DashboardWindowMode) {
+            mode = selection
+            guard appliedMode != mode else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.appliedMode != self.mode else { return }
+                self.applyWindowSize()
+            }
+        }
 
         override func layout() {
             super.layout()
@@ -3787,16 +3835,44 @@ private struct WindowDefaults: NSViewRepresentable {
             guard let window else { return }
             PulseScreenPrivacy.applySaved(to: window)
             window.isRestorable = false
-            let visibleHeight = window.screen?.visibleFrame.height ?? 740
-            let titleBarHeight = window.frame.height - window.contentRect(forFrameRect: window.frame).height
-            window.setContentSize(NSSize(width: dashboardWidth, height: min(700, visibleHeight - titleBarHeight)))
+            appliedMode = nil
+            setMode(mode)
             chromeObservers = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
-                               NSWindow.didEndLiveResizeNotification, NSWindow.didChangeScreenNotification].map { name in
+                               NSWindow.didEndLiveResizeNotification, NSWindow.didChangeScreenNotification,
+                               NSWindow.didExitFullScreenNotification].map { name in
                 NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                    Task { @MainActor in self?.queueTrafficLightAlignment() }
+                    Task { @MainActor in
+                        if let self, self.appliedMode != self.mode ||
+                            (name == NSWindow.didChangeScreenNotification && self.mode != .flexible) {
+                            self.applyWindowSize()
+                        }
+                        self?.queueTrafficLightAlignment()
+                    }
                 }
             }
             queueTrafficLightAlignment()
+        }
+
+        private func applyWindowSize() {
+            guard let window = configuredWindow, !window.styleMask.contains(.fullScreen),
+                  let visibleFrame = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+            let current = window.contentRect(forFrameRect: window.frame).size
+            let available = window.contentRect(forFrameRect: visibleFrame).size
+            let preset = mode.presetSize
+            let minimum = DashboardWindowMode.minimumSize
+            let width = min(max(mode == .flexible ? current.width : preset.width, minimum.width), available.width)
+            let preferredHeight = appliedMode == mode || mode == .flexible ? current.height : preset.height
+            let height = min(max(preferredHeight, minimum.height), available.height)
+            appliedMode = mode
+
+            window.contentMinSize = NSSize(width: mode == .flexible ? minimum.width : width, height: minimum.height)
+            window.contentMaxSize = NSSize(width: mode == .flexible ? CGFloat.greatestFiniteMagnitude : width,
+                                           height: CGFloat.greatestFiniteMagnitude)
+
+            let size = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: width, height: height)).size
+            let origin = CGPoint(x: max(visibleFrame.minX, min(window.frame.minX, visibleFrame.maxX - size.width)),
+                                 y: max(visibleFrame.minY, min(window.frame.maxY - size.height, visibleFrame.maxY - size.height)))
+            window.setFrame(NSRect(origin: origin, size: size), display: true)
         }
 
         private func queueTrafficLightAlignment() {
@@ -3979,6 +4055,8 @@ private struct RefreshDetails: View {
 
 struct ProviderLayoutOptions: View {
     @ObservedObject var state: DashboardState
+    let showsWindowMode: Bool
+    @AppStorage(DashboardWindowMode.preferenceKey) private var windowMode = DashboardWindowMode.standard
     @AppStorage(PulseDock.preferenceKey) private var showsDockIcon = false
     @AppStorage(PulseScreenPrivacy.preferenceKey) private var hideFromScreenShare = false
     @AppStorage("pulseAttachToT3Usage") private var attachToT3Usage = false
@@ -4002,6 +4080,24 @@ struct ProviderLayoutOptions: View {
     var body: some View {
         let drivers = state.orderedDrivers
         VStack(alignment: .leading, spacing: rowSpacing) {
+            if showsWindowMode {
+                Text("Window size")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Picker("Window size", selection: $windowMode) {
+                    ForEach(DashboardWindowMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize(horizontal: false, vertical: true)
+                Text(windowMode.detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider().padding(.vertical, 3)
+            }
             HStack {
                 Text("Provider order").font(.headline)
                 Spacer()
@@ -5107,6 +5203,7 @@ struct PulseDashboardScene: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("pulseIntroSeenV3") private var introSeen = false
+    @AppStorage(DashboardWindowMode.preferenceKey) private var windowMode = DashboardWindowMode.standard
     @State private var stage: IntroStage = .waiting
     @State private var scanVisible = false
     @State private var revealProviders = false
@@ -5131,11 +5228,11 @@ struct PulseDashboardScene: View {
                     .transition(.opacity)
             }
         }
-        .frame(width: dashboardWidth)
-        .frame(minHeight: 430, maxHeight: .infinity)
+        .frame(minWidth: DashboardWindowMode.minimumSize.width, maxWidth: .infinity,
+               minHeight: DashboardWindowMode.minimumSize.height, maxHeight: .infinity)
         .background(dashboardSurface.ignoresSafeArea())
         .preferredColorScheme(.dark)
-        .background(WindowDefaults())
+        .background(WindowDefaults(mode: windowMode))
         .onAppear {
             T3OverlayController.shared.install(state: state)
             status.install(state: state) { openWindow(id: "dashboard") }
@@ -5315,9 +5412,9 @@ struct Pulse: App {
         Window("Pulse", id: "dashboard") {
             PulseDashboardScene(state: dashboard, status: status)
         }
-        .defaultSize(width: dashboardWidth, height: 700)
+        .defaultSize(DashboardWindowMode.standard.presetSize)
         .windowStyle(.hiddenTitleBar)
-        .windowResizability(.contentSize)
+        .windowResizability(.contentMinSize)
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Updates…") { PulseUpdates.shared.controller.checkForUpdates(nil) }

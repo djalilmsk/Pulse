@@ -110,66 +110,28 @@ struct Profile: Identifiable, Sendable, Equatable {
         }
         return .teal
     }
-
-    var tokenFile: URL { Self.antigravityTokenFile(id) }
-
-    static func antigravityTokenFile(_ id: String) -> URL {
-        let hash = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".t3/userdata/providers/antigravity")
-            .appendingPathComponent(hash)
-            .appendingPathComponent("antigravity-acp/antigravity-oauth-token")
-    }
 }
 
 enum QuotaCLI {
-    private struct Identity: Decodable {
-        let idTokenEmail: String
-    }
-
-    static func read(_ profile: Profile) throws -> Snapshot {
-        let candidates = [
-            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agy").path,
-            "/opt/homebrew/bin/agy",
-            "/usr/local/bin/agy",
-        ]
-        guard let executable = candidates.first(where: FileManager.default.isExecutableFile(atPath:)) else {
+    static func read(email: String? = nil) throws -> Snapshot {
+        let env = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let paths = [home.appendingPathComponent(".local/bin").path, "/opt/homebrew/bin", "/usr/local/bin"]
+            + (env["PATH"] ?? "").split(separator: ":").map(String.init)
+        guard let executable = paths.map({ $0 + "/agy" }).first(where: FileManager.default.isExecutableFile(atPath:)) else {
             throw Failure("Antigravity CLI is missing. Install agy and sign in first.")
-        }
-        let files = FileManager.default
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let token = try? Data(contentsOf: profile.tokenFile),
-              let identity = try? decoder.decode(Identity.self, from: token),
-              !identity.idTokenEmail.isEmpty,
-              profile.email.map({ $0.caseInsensitiveCompare(identity.idTokenEmail) == .orderedSame }) != false else {
-            throw Failure("No readable T3 Google sign-in found.")
-        }
-
-        let directory = files.temporaryDirectory.appendingPathComponent("antigravity-usage-" + UUID().uuidString)
-        try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? files.removeItem(at: directory) }
-        let cliData = directory.appendingPathComponent("antigravity-cli")
-        try files.createDirectory(at: cliData, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let cleanWork = directory.appendingPathComponent("work")
-        try files.createDirectory(at: cleanWork, withIntermediateDirectories: false)
-        let cliToken = cliData.appendingPathComponent("antigravity-oauth-token")
-        guard files.createFile(atPath: cliToken.path, contents: token, attributes: [.posixPermissions: 0o600]) else {
-            throw Failure("Couldn’t prepare the isolated CLI profile.")
         }
 
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = [
-            "--gemini_dir", directory.path, "--app_data_dir", "antigravity-cli",
             "--print", "/usage", "--output-format", "json", "--print-timeout", "12s",
         ]
-        process.currentDirectoryURL = cleanWork
-        var environment = ProcessInfo.processInfo.environment
+        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+        var environment = env
         environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
-        for key in ["GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
+        for key in ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
             environment.removeValue(forKey: key)
         }
         process.environment = environment
@@ -185,15 +147,17 @@ enum QuotaCLI {
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw Failure("agy couldn’t read quota using this T3 sign-in.")
+            throw Failure("agy couldn’t read quota. Sign in with agy first.")
         }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let report = try? decoder.decode(CLIReport.self, from: data),
               report.status == "SUCCESS", report.command.name == "usage", report.numTurns == 0,
               !report.command.data.groups.flatMap(\.buckets).isEmpty,
               report.command.data.groups.flatMap(\.buckets).allSatisfy({ (0...1).contains($0.remainingFraction) }) else {
             throw Failure("agy didn’t return a recognized quota report.")
         }
-        return Snapshot(email: identity.idTokenEmail, captured: Date(), groups: report.command.data.groups)
+        return Snapshot(email: email ?? "", captured: Date(), groups: report.command.data.groups)
     }
 
     struct Failure: LocalizedError {
@@ -396,14 +360,10 @@ enum T3 {
         let usageLimits: Limits?
     }
 
-    private struct GoogleIdentity: Decodable {
-        let id_token_email: String?
-    }
-
     static func profiles() throws -> [Profile] {
         let decoder = JSONDecoder()
         let settings = try decoder.decode(Settings.self, from: Data(contentsOf: root.appendingPathComponent("userdata/settings.json")))
-        return settings.providerInstances.compactMap { id, config in
+        let discovered: [Profile] = settings.providerInstances.compactMap { id, config in
             guard config.enabled != false, !id.contains("/"), id != ".", id != ".." else { return nil }
             let url = root.appendingPathComponent("caches").appendingPathComponent(id + ".json")
             let candidate = (try? Data(contentsOf: url)).flatMap { try? decoder.decode(Cache.self, from: $0) }
@@ -426,20 +386,23 @@ enum T3 {
                 return Snapshot(email: cache?.auth?.email ?? "", captured: date,
                                 groups: [QuotaGroup(name: "Subscription", buckets: buckets)])
             }
-            let googleEmail: String?
-            if config.driver == "antigravity",
-               let credentials = try? Data(contentsOf: Profile.antigravityTokenFile(id)) {
-                googleEmail = (try? decoder.decode(GoogleIdentity.self, from: credentials))?.id_token_email
-            } else {
-                googleEmail = nil
-            }
             return Profile(id: id, driver: config.driver, name: config.displayName ?? cache?.displayName ?? providerName(config.driver),
-                           accent: config.accentColor ?? cache?.accentColor, email: googleEmail ?? cache?.auth?.email,
+                           accent: config.accentColor ?? cache?.accentColor, email: cache?.auth?.email,
                            plan: cache?.auth?.label, credits: limits?.resetCredits?.availableCount,
                            creditExpiresAt: limits?.resetCredits?.nextExpiresAt.flatMap(parseDate),
                            codexConfig: config.config, usesDefaultMuseCLI: id == "muse" && config.usesDefaultMuseCLI,
                            reading: reading)
         }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let uncachedAntigravity = discovered.filter { $0.driver == "antigravity" && $0.reading == nil }
+        guard uncachedAntigravity.count > 1, let first = uncachedAntigravity.first else {
+            return discovered
+        }
+        let collapsed = Profile(id: "antigravity", driver: "antigravity", name: "Antigravity",
+                                accent: first.accent, email: nil, plan: first.plan,
+                                credits: nil, creditExpiresAt: nil, codexConfig: nil,
+                                usesDefaultMuseCLI: false, reading: nil)
+        return (discovered.filter { !($0.driver == "antigravity" && $0.reading == nil) } + [collapsed])
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     static func providerName(_ driver: String) -> String {
@@ -2419,7 +2382,7 @@ final class DashboardState: ObservableObject {
         if inventory.map(\.id) != profiles.map(\.id) {
             watchedFiles = [T3.root.appendingPathComponent("userdata/settings.json")] + inventory.map {
                 T3.root.appendingPathComponent("caches").appendingPathComponent($0.id + ".json")
-            } + inventory.filter { $0.driver == "antigravity" }.map(\.tokenFile)
+            }
         }
         profiles = inventory
     }
@@ -2453,7 +2416,7 @@ final class DashboardState: ObservableObject {
 
     func reading(_ profile: Profile) -> Snapshot? {
         guard let live = snapshots[profile.id],
-              let email = profile.email ?? (profile.usesDefaultMuseCLI ? "" : nil),
+              let email = profile.email ?? (profile.usesDefaultMuseCLI || profile.driver == "antigravity" ? "" : nil),
               email.caseInsensitiveCompare(live.email) == .orderedSame else {
             return profile.reading
         }
@@ -2500,7 +2463,7 @@ final class DashboardState: ObservableObject {
     func refresh(reloadInventory: Bool = true, includeCodex: Bool = true) async {
         guard pending.isEmpty, !refreshingT3Providers else { return }
         if reloadInventory { readInventory() }
-        let cliProfiles = profiles.filter { $0.driver == "antigravity" && $0.reading == nil }
+        let cliProfiles = Array(profiles.filter { $0.driver == "antigravity" && $0.reading == nil }.prefix(1))
         let codexProfiles = includeCodex ? profiles.filter { $0.driver == "codex" && $0.email != nil } : []
         if !codexProfiles.isEmpty { lastCodexAttempt = .now }
         let t3Profiles = profiles.filter { $0.driver != "codex" && $0.driver != "antigravity" }
@@ -2523,12 +2486,10 @@ final class DashboardState: ObservableObject {
                     await self?.finishT3Refresh(ids: fallback, refreshed: refreshed)
                 }
             }
-            if !cliProfiles.isEmpty {
+            if let profile = cliProfiles.first {
                 group.addTask { [weak self] in
-                    for profile in cliProfiles {
-                        let result = Result { try QuotaCLI.read(profile) }
-                        await self?.record(profile.id, result: result)
-                    }
+                    let result = Result { try QuotaCLI.read(email: profile.email) }
+                    await self?.record(profile.id, result: result)
                 }
             }
             for lane in 0..<min(2, codexProfiles.count) {

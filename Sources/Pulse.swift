@@ -101,11 +101,8 @@ struct Profile: Identifiable, Sendable, Equatable {
     let codexConfig: T3.Config.Codex?
     let usesDefaultMuseCLI: Bool
     let antigravityTokenFile: URL?
+    let antigravityLoginDestination: URL?
     let reading: Snapshot?
-
-    var usesDefaultAntigravityCLI: Bool {
-        driver == "antigravity" && antigravityTokenFile == nil && reading == nil
-    }
 
     var accountTint: Color {
         if let hex = accent,
@@ -132,53 +129,65 @@ enum QuotaCLI {
         return signIn.id_token_email
     }
 
-    static func read(_ profile: Profile) throws -> Snapshot {
+    private static func executable() throws -> URL {
         let env = ProcessInfo.processInfo.environment
         let files = FileManager.default
         let home = files.homeDirectoryForCurrentUser
         let paths = [home.appendingPathComponent(".local/bin").path, "/opt/homebrew/bin", "/usr/local/bin"]
             + (env["PATH"] ?? "").split(separator: ":").map(String.init)
         guard let executable = paths.map({ $0 + "/agy" }).first(where: files.isExecutableFile(atPath:)) else {
-            throw Failure("Antigravity CLI is missing. Install agy and sign in first.")
+            throw Failure("Install the Antigravity CLI (agy) to continue.")
         }
+        return URL(fileURLWithPath: executable)
+    }
 
+    private static func scratchDirectory() throws -> URL {
+        let files = FileManager.default
         let scratch = files.temporaryDirectory.appendingPathComponent("pulse-agy-" + UUID().uuidString)
         try files.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? files.removeItem(at: scratch) }
+        return scratch
+    }
 
-        var environment = env
+    private static func environment() -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
         environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-        for key in ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_ACP_FORCE_FILE_STORAGE", "GEMINI_HOME",
-                    "GOOGLE_API_KEY", "GEMINI_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS"] {
+        environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
+        for key in ["AGY_ACP_FORCE_FILE_STORAGE", "GEMINI_HOME", "GOOGLE_API_KEY", "GEMINI_API_KEY",
+                    "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
+                    "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI", "GCLOUD_PROJECT",
+                    "CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH"] {
             environment.removeValue(forKey: key)
         }
-        var arguments = ["--print", "/usage", "--output-format", "json", "--print-timeout", "12s"]
-        var email = ""
-        if let tokenFile = profile.antigravityTokenFile {
-            guard let token = try? Data(contentsOf: tokenFile), let identity = signInEmail(in: token) else {
-                throw Failure("No readable Google sign-in for this T3 profile.")
-            }
-            guard profile.email?.caseInsensitiveCompare(identity) == .orderedSame else {
-                throw Failure("The T3 Google sign-in changed. Refresh to try again.")
-            }
-            let cliData = scratch.appendingPathComponent("antigravity-cli")
-            try files.createDirectory(at: cliData, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            // Keep any updates agy makes to the credentials inside the temporary profile.
-            let copy = cliData.appendingPathComponent(tokenFile.lastPathComponent)
-            guard files.createFile(atPath: copy.path, contents: token, attributes: [.posixPermissions: 0o600]) else {
-                throw Failure("Couldn’t prepare the isolated Antigravity sign-in.")
-            }
-            arguments += ["--gemini_dir", scratch.path, "--app_data_dir", "antigravity-cli"]
-            environment["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
-            email = identity
+        return environment
+    }
+
+    static func read(_ profile: Profile) throws -> Snapshot {
+        let executable = try executable()
+        let files = FileManager.default
+        guard let tokenFile = profile.antigravityTokenFile,
+              let token = try? Data(contentsOf: tokenFile), let email = signInEmail(in: token) else {
+            throw Failure("No readable Google sign-in for this T3 profile.")
+        }
+        guard profile.email?.caseInsensitiveCompare(email) == .orderedSame else {
+            throw Failure("The T3 Google sign-in changed. Refresh to try again.")
+        }
+        let scratch = try scratchDirectory()
+        defer { try? files.removeItem(at: scratch) }
+        let cliData = scratch.appendingPathComponent("antigravity-cli")
+        try files.createDirectory(at: cliData, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        // Keep any updates agy makes to the credentials inside the temporary profile.
+        let copy = cliData.appendingPathComponent(tokenFile.lastPathComponent)
+        guard files.createFile(atPath: copy.path, contents: token, attributes: [.posixPermissions: 0o600]) else {
+            throw Failure("Couldn’t prepare the isolated Antigravity sign-in.")
         }
 
         let process = Process()
         let output = Pipe()
-        process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = arguments
+        process.executableURL = executable
+        process.arguments = ["--print", "/usage", "--output-format", "json", "--print-timeout", "12s",
+                             "--gemini_dir", scratch.path, "--app_data_dir", "antigravity-cli"]
         process.currentDirectoryURL = scratch
-        process.environment = environment
+        process.environment = environment()
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = FileHandle.nullDevice
@@ -191,9 +200,7 @@ enum QuotaCLI {
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         guard process.terminationStatus == 0 else {
-            throw Failure(profile.antigravityTokenFile == nil
-                ? "agy couldn’t read quota. Sign in with agy first."
-                : "agy couldn’t read quota using this T3 sign-in.")
+            throw Failure("agy couldn’t read quota using this T3 sign-in.")
         }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
@@ -204,6 +211,116 @@ enum QuotaCLI {
             throw Failure("agy didn’t return a recognized quota report.")
         }
         return Snapshot(email: email, captured: Date(), groups: report.command.data.groups)
+    }
+
+    private static func codeSignInURL(_ line: Data) -> URL? {
+        let value = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parts = URLComponents(string: value), parts.scheme == "https",
+              parts.host == "accounts.google.com", parts.user == nil, parts.password == nil,
+              parts.port == nil, parts.fragment == nil, ["/o/oauth2/auth", "/o/oauth2/v2/auth"].contains(parts.path),
+              parts.queryItems?.filter({ $0.name == "redirect_uri" }).map(\.value) == ["https://antigravity.google/oauth-callback"],
+              parts.queryItems?.filter({ $0.name == "response_type" }).map(\.value) == ["code"] else { return nil }
+        return parts.url
+    }
+
+    static func authenticate(requestCode: (@Sendable (URL) async -> String?)? = nil) async throws -> Data {
+        let executable = try executable()
+        let scratch = try scratchDirectory()
+        defer { try? FileManager.default.removeItem(at: scratch) }
+
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        var env = environment()
+        for key in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "BROWSER"] {
+            env.removeValue(forKey: key)
+        }
+        process.executableURL = executable
+        process.arguments = ["acp", "--gemini-dir", scratch.path, "--app-data-dir", "antigravity-acp"]
+        if requestCode != nil { process.arguments?.append("--login") }
+        process.currentDirectoryURL = scratch
+        process.environment = env
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        try Task.checkCancellation()
+        try process.run()
+        let stop = DispatchWorkItem { if process.isRunning { process.terminate() } }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 300, execute: stop)
+        defer {
+            stop.cancel()
+            try? input.fileHandleForWriting.close()
+            if process.isRunning { process.terminate() }
+            process.waitUntilExit()
+        }
+
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let requests = """
+            {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}
+            {"jsonrpc":"2.0","id":2,"method":"authenticate","params":{"methodId":"oauth-personal"}}
+
+            """
+            if requestCode == nil {
+                try input.fileHandleForWriting.write(contentsOf: Data(requests.utf8))
+            }
+            var buffer = Data()
+            authentication: while true {
+                let chunk = output.fileHandleForReading.availableData
+                try Task.checkCancellation()
+                guard !chunk.isEmpty else { throw Failure("Google sign-in did not finish. Try again.") }
+                buffer.append(chunk)
+                while let newline = buffer.firstIndex(of: 10) {
+                    let line = Data(buffer.prefix(upTo: newline))
+                    buffer.removeSubrange(...newline)
+                    if let requestCode {
+                        guard let url = codeSignInURL(line) else { continue }
+                        guard let code = await requestCode(url) else {
+                            try Task.checkCancellation()
+                            throw Failure("Google sign-in timed out. Try again.")
+                        }
+                        try Task.checkCancellation()
+                        guard process.isRunning else { throw Failure("Google sign-in expired. Try again.") }
+                        try input.fileHandleForWriting.write(contentsOf: Data((code + "\n").utf8))
+                        _ = output.fileHandleForReading.readDataToEndOfFile()
+                        process.waitUntilExit()
+                        try Task.checkCancellation()
+                        guard process.terminationStatus == 0 else {
+                            throw Failure("Antigravity couldn’t accept the code. Start a new sign-in and try again.")
+                        }
+                        break authentication
+                    }
+                    let message = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any]
+                    guard let message, message["id"] as? Int == 2 else { continue }
+                    guard message["result"] != nil else {
+                        throw Failure("Antigravity couldn’t finish the Google sign-in. Try again.")
+                    }
+                    break authentication
+                }
+                guard buffer.count < 1_048_576 else { throw Failure("Unexpected Antigravity sign-in response.") }
+            }
+            let tokenFile = scratch.appendingPathComponent("antigravity-acp/antigravity-oauth-token")
+            guard let token = try? Data(contentsOf: tokenFile), signInEmail(in: token) != nil else {
+                throw Failure("Antigravity didn’t save a sign-in for this profile.")
+            }
+            return token
+        } onCancel: {
+            if process.isRunning { process.terminate() }
+        }
+    }
+
+    static func saveSignIn(_ token: Data, at destination: URL) throws {
+        let files = FileManager.default
+        let directory = destination.deletingLastPathComponent()
+        try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let staged = directory.appendingPathComponent(".pulse-sign-in-" + UUID().uuidString)
+        guard files.createFile(atPath: staged.path, contents: token, attributes: [.posixPermissions: 0o600]) else {
+            throw Failure("Couldn’t save the Antigravity sign-in.")
+        }
+        defer { try? files.removeItem(at: staged) }
+        // A T3 sign-in that finishes in parallel keeps its own token.
+        try files.linkItem(at: staged, to: destination)
     }
 
     struct Failure: LocalizedError {
@@ -344,12 +461,13 @@ enum T3 {
         }
         let config: Codex?
         let usesDefaultMuseCLI: Bool
+        let usesPersonalAntigravitySignIn: Bool
         let driver: String
         let enabled: Bool?
         let displayName: String?
         let accentColor: String?
 
-        private enum MuseKeys: String, CodingKey { case binaryPath }
+        private enum ProviderKeys: String, CodingKey { case binaryPath, authMethod }
 
         private enum CodingKeys: String, CodingKey {
             case config, driver, enabled, displayName, accentColor
@@ -362,9 +480,11 @@ enum T3 {
             displayName = try values.decodeIfPresent(String.self, forKey: .displayName)
             accentColor = try values.decodeIfPresent(String.self, forKey: .accentColor)
             config = driver == "codex" ? try values.decodeIfPresent(Codex.self, forKey: .config) : nil
+            let provider = try? values.nestedContainer(keyedBy: ProviderKeys.self, forKey: .config)
+            let authMethod = try? provider?.decodeIfPresent(String.self, forKey: .authMethod)
+            usesPersonalAntigravitySignIn = driver == "antigravity" && (authMethod == nil || authMethod == "oauth-personal")
             if driver == "muse" {
-                let settings = try? values.nestedContainer(keyedBy: MuseKeys.self, forKey: .config)
-                let binary = try? settings?.decodeIfPresent(String.self, forKey: .binaryPath)
+                let binary = try? provider?.decodeIfPresent(String.self, forKey: .binaryPath)
                 usesDefaultMuseCLI = binary == nil || binary == "" || binary == "muse"
             } else {
                 usesDefaultMuseCLI = false
@@ -415,7 +535,6 @@ enum T3 {
         let settingsFile = root.appendingPathComponent("userdata/settings.json")
         let settings = try decoder.decode(Settings.self, from: Data(contentsOf: settingsFile))
         var watchedFiles = [settingsFile]
-        var needsAntigravityKeychain = false
         var profiles: [Profile] = settings.providerInstances.compactMap { id, config in
             guard config.enabled != false, !id.contains("/"), id != ".", id != ".." else { return nil }
             let url = root.appendingPathComponent("caches").appendingPathComponent(id + ".json")
@@ -425,12 +544,17 @@ enum T3 {
             guard config.enabled == true || cache?.enabled != false else { return nil }
 
             var tokenFile: URL?
+            var loginDestination: URL?
             if config.driver == "antigravity" {
                 let hash = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
                 let path = root.appendingPathComponent("userdata/providers/antigravity")
                     .appendingPathComponent(hash).appendingPathComponent("antigravity-acp/antigravity-oauth-token")
                 watchedFiles.append(path)
-                if FileManager.default.fileExists(atPath: path.path) { tokenFile = path }
+                if FileManager.default.fileExists(atPath: path.path) {
+                    tokenFile = path
+                } else if config.usesPersonalAntigravitySignIn {
+                    loginDestination = path
+                }
             }
             let fileEmail = tokenFile.flatMap(QuotaCLI.signInEmail(at:))
             let cacheMatchesSignIn = fileEmail.map { cache?.auth?.email?.caseInsensitiveCompare($0) == .orderedSame } ?? true
@@ -451,22 +575,12 @@ enum T3 {
                 return Snapshot(email: cache?.auth?.email ?? "", captured: date,
                                 groups: [QuotaGroup(name: "Subscription", buckets: buckets)])
             }
-            if config.driver == "antigravity", tokenFile == nil, reading == nil {
-                needsAntigravityKeychain = true
-                return nil
-            }
             return Profile(id: id, driver: config.driver, name: config.displayName ?? cache?.displayName ?? providerName(config.driver),
                            accent: config.accentColor ?? cache?.accentColor, email: fileEmail ?? cache?.auth?.email,
                            plan: cacheMatchesSignIn ? cache?.auth?.label : nil, credits: limits?.resetCredits?.availableCount,
                            creditExpiresAt: limits?.resetCredits?.nextExpiresAt.flatMap(parseDate),
                            codexConfig: config.config, usesDefaultMuseCLI: id == "muse" && config.usesDefaultMuseCLI,
-                           antigravityTokenFile: tokenFile, reading: reading)
-        }
-        if needsAntigravityKeychain {
-            let keychainID = profiles.contains { $0.id == "antigravity" } ? "antigravity/keychain" : "antigravity"
-            profiles.append(Profile(id: keychainID, driver: "antigravity", name: "Antigravity (Keychain)",
-                                    accent: nil, email: nil, plan: nil, credits: nil, creditExpiresAt: nil,
-                                    codexConfig: nil, usesDefaultMuseCLI: false, antigravityTokenFile: nil, reading: nil))
+                           antigravityTokenFile: tokenFile, antigravityLoginDestination: loginDestination, reading: reading)
         }
         profiles.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         return (profiles, watchedFiles)
@@ -2366,6 +2480,26 @@ private struct QuotaHistoryDialog: View {
 
 }
 
+struct AntigravityRefreshSchedule {
+    private var lastCheck: [String: Date] = [:]
+    private var lastSlot = Date.distantPast
+
+    func next(for ids: [String]) -> (id: String, date: Date)? {
+        guard let id = ids.min(by: { lastCheck[$0, default: .distantPast] < lastCheck[$1, default: .distantPast] }) else {
+            return nil
+        }
+        let spacing = max(15, 300 / Double(ids.count))
+        return (id, max(lastSlot.addingTimeInterval(spacing), lastCheck[id, default: .distantPast].addingTimeInterval(300)))
+    }
+
+    mutating func checked(_ id: String, at date: Date) {
+        lastCheck[id] = date
+        lastSlot = date
+    }
+
+    mutating func reset(_ id: String) { lastCheck[id] = nil }
+}
+
 @MainActor
 final class DashboardState: ObservableObject {
     let alerts = QuotaAlerts()
@@ -2377,7 +2511,10 @@ final class DashboardState: ObservableObject {
     }()
     @Published private(set) var errors: [String: String] = [:]
     @Published private(set) var pending: Set<String> = []
-    @Published private(set) var nextRefresh: Date?
+    @Published private var nextT3Refresh: Date?
+    @Published private var antigravitySchedule = AntigravityRefreshSchedule()
+    @Published private(set) var antigravitySignInID: String?
+    @Published private(set) var antigravitySignInURL: URL?
     @Published private(set) var inventoryError = false
     @Published private(set) var initialScanFinished = false
     @Published private(set) var initialScanIDs: Set<String> = []
@@ -2421,6 +2558,20 @@ final class DashboardState: ObservableObject {
     private var watchedFiles = [T3.root.appendingPathComponent("userdata/settings.json")]
     private var refreshingT3Providers = false
     private var antigravityReadingsDirty = false
+    private var antigravitySignInTask: Task<Void, Never>?
+    private var antigravitySignInCodes: AsyncStream<String>.Continuation?
+
+    private var antigravityCLIProfiles: [Profile] {
+        profiles.filter { $0.antigravityTokenFile != nil && $0.reading == nil }
+    }
+
+    private var nextAntigravityCheck: (id: String, date: Date)? {
+        antigravitySchedule.next(for: antigravityCLIProfiles.map(\.id))
+    }
+
+    var nextRefresh: Date? {
+        [nextT3Refresh, nextAntigravityCheck?.date].compactMap { $0 }.min()
+    }
 
     func startMonitoring() {
         guard monitorTask == nil else { return }
@@ -2451,6 +2602,7 @@ final class DashboardState: ObservableObject {
             let previous = profiles.first { $0.id == profile.id }
             if previous?.email != profile.email || previous?.antigravityTokenFile != profile.antigravityTokenFile {
                 errors[profile.id] = nil
+                antigravitySchedule.reset(profile.id)
             }
         }
         profiles = inventory.profiles
@@ -2485,7 +2637,7 @@ final class DashboardState: ObservableObject {
 
     func reading(_ profile: Profile) -> Snapshot? {
         guard let live = snapshots[profile.id],
-              let email = profile.email ?? (profile.usesDefaultMuseCLI || profile.usesDefaultAntigravityCLI ? "" : nil),
+              let email = profile.email ?? (profile.usesDefaultMuseCLI ? "" : nil),
               email.caseInsensitiveCompare(live.email) == .orderedSame else {
             return profile.reading
         }
@@ -2498,17 +2650,82 @@ final class DashboardState: ObservableObject {
         return T3.providerName(profile.driver) + " CLI"
     }
 
+    func signInToAntigravity(_ profile: Profile, anotherBrowser: Bool) {
+        guard antigravitySignInTask == nil, let destination = profile.antigravityLoginDestination else { return }
+        antigravitySignInID = profile.id
+        errors[profile.id] = nil
+        let codes = AsyncStream<String>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        if anotherBrowser { antigravitySignInCodes = codes.continuation }
+        antigravitySignInTask = Task { [self] in
+            let timeout = Task {
+                try await Task.sleep(for: .seconds(300))
+                codes.continuation.finish()
+            }
+            defer {
+                timeout.cancel()
+                codes.continuation.finish()
+                antigravitySignInCodes = nil
+                antigravitySignInURL = nil
+                antigravitySignInID = nil
+                antigravitySignInTask = nil
+            }
+            do {
+                let requestCode: (@Sendable (URL) async -> String?)?
+                if anotherBrowser {
+                    requestCode = { [weak self] url in
+                        await self?.setAntigravitySignInURL(url, profileID: profile.id)
+                        var iterator = codes.stream.makeAsyncIterator()
+                        return await iterator.next()
+                    }
+                } else {
+                    requestCode = nil
+                }
+                let token = try await QuotaCLI.authenticate(requestCode: requestCode)
+                try Task.checkCancellation()
+                let current = try T3.profiles().first { $0.id == profile.id }
+                guard current?.antigravityLoginDestination == destination else {
+                    throw QuotaCLI.Failure("This T3 profile changed during sign-in. Refresh and try again.")
+                }
+                try QuotaCLI.saveSignIn(token, at: destination)
+                readInventory()
+            } catch is CancellationError {
+                return
+            } catch {
+                errors[profile.id] = error.localizedDescription
+            }
+        }
+    }
+
+    private func setAntigravitySignInURL(_ url: URL, profileID: String) {
+        guard antigravitySignInID == profileID else { return }
+        antigravitySignInURL = url
+    }
+
+    func submitAntigravitySignInCode(_ code: String, profileID: String) -> Bool {
+        let code = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard antigravitySignInID == profileID, antigravitySignInURL != nil, let antigravitySignInCodes,
+              code.range(of: #"^[A-Za-z0-9_./~-]{1,2048}$"#, options: .regularExpression) != nil else { return false }
+        antigravitySignInURL = nil
+        antigravitySignInCodes.yield(code)
+        return true
+    }
+
+    func cancelAntigravitySignIn() { antigravitySignInTask?.cancel() }
+
     private func monitor() async {
         while !Task.isCancelled {
             if inventoryChanged() || inventoryError { readInventory() }
             let now = Date()
-            let missing = profiles.contains { $0.driver == "antigravity" && reading($0) == nil && errors[$0.id] == nil }
+            let firstCheck = lastLoad == .distantPast
+            let t3Due = firstCheck || now >= (nextT3Refresh ?? .distantFuture)
+            let antigravityDue = now >= (nextAntigravityCheck?.date ?? .distantFuture)
             let staleCodex = now.timeIntervalSince(lastCodexAttempt) >= 600 && profiles.contains {
                 guard $0.driver == "codex", $0.email != nil else { return false }
                 return now.timeIntervalSince(reading($0)?.captured ?? .distantPast) >= 600
             }
-            if lastLoad == .distantPast || now >= (nextRefresh ?? .distantFuture) || missing || staleCodex {
-                await refresh(reloadInventory: false, includeCodex: lastLoad == .distantPast || staleCodex)
+            if t3Due || antigravityDue || staleCodex {
+                await refresh(reloadInventory: false, includeCodex: firstCheck || staleCodex,
+                              includeT3: t3Due, automatic: true)
             }
             if !profiles.isEmpty { await alerts.updateAuthorization() }
             let checkedAt = Date()
@@ -2529,19 +2746,26 @@ final class DashboardState: ObservableObject {
         }
     }
 
-    func refresh(reloadInventory: Bool = true, includeCodex: Bool = true) async {
+    func refresh(reloadInventory: Bool = true, includeCodex: Bool = true, includeT3: Bool = true,
+                 automatic: Bool = false) async {
         guard pending.isEmpty, !refreshingT3Providers else { return }
         if reloadInventory { readInventory() }
-        let cliProfiles = profiles.filter { $0.driver == "antigravity" && $0.reading == nil }
+        let cliProfiles = if automatic, let next = nextAntigravityCheck, next.date <= .now {
+            antigravityCLIProfiles.filter { $0.id == next.id }
+        } else if automatic {
+            [Profile]()
+        } else {
+            antigravityCLIProfiles
+        }
         let codexProfiles = includeCodex ? profiles.filter { $0.driver == "codex" && $0.email != nil } : []
         if !codexProfiles.isEmpty { lastCodexAttempt = .now }
-        let t3Profiles = profiles.filter { $0.driver != "codex" && $0.driver != "antigravity" }
+        let t3Profiles = includeT3 ? profiles.filter { $0.driver != "codex" && $0.driver != "antigravity" } : []
         let t3IDs = Set(t3Profiles.map(\.id))
         refreshingT3Providers = !t3IDs.isEmpty
         pending = Set((cliProfiles + codexProfiles).map(\.id)).union(t3IDs)
         if !initialScanFinished { initialScanIDs = pending }
         lastLoad = .now
-        nextRefresh = nil
+        if includeT3 { nextT3Refresh = nil }
         await withTaskGroup(of: Void.self) { group in
             if !t3IDs.isEmpty {
                 group.addTask { [weak self] in
@@ -2559,7 +2783,7 @@ final class DashboardState: ObservableObject {
                 group.addTask { [weak self] in
                     for profile in cliProfiles {
                         let result = Result { try QuotaCLI.read(profile) }
-                        await self?.record(profile.id, result: result)
+                        await self?.recordAntigravity(profile.id, result: result)
                     }
                 }
             }
@@ -2580,7 +2804,7 @@ final class DashboardState: ObservableObject {
             }
             antigravityReadingsDirty = false
         }
-        if !cliProfiles.isEmpty || !t3IDs.isEmpty { nextRefresh = Date().addingTimeInterval(300) }
+        if !t3IDs.isEmpty { nextT3Refresh = Date().addingTimeInterval(300) }
         if !initialScanFinished { initialScanFinished = true }
     }
 
@@ -2612,6 +2836,11 @@ final class DashboardState: ObservableObject {
             errors[id] = error.localizedDescription
         }
         pending.remove(id)
+    }
+
+    private func recordAntigravity(_ id: String, result: Result<Snapshot, Error>) {
+        antigravitySchedule.checked(id, at: .now)
+        record(id, result: result)
     }
 }
 
@@ -2732,6 +2961,7 @@ private enum QuotaRecommendation {
 
 struct QuotaTile: View {
     @ObservedObject var alerts: QuotaAlerts
+    @ObservedObject var state: DashboardState
     let alertKey: QuotaWindowKey?
     let profile: Profile
     let snapshot: Snapshot?
@@ -2745,6 +2975,9 @@ struct QuotaTile: View {
     @State private var resetBusy = false
     @State private var resetStatus: String?
     @State private var spentAt: Date?
+    @State private var signInCode = ""
+    @State private var signInCodeError = false
+    @State private var copiedSignInLink = false
 
     private var subscriptionPlan: String? {
         snapshot?.plan ?? AccountPlan.cached(profile.plan, driver: profile.driver)
@@ -2755,6 +2988,8 @@ struct QuotaTile: View {
     private let creditTint = Color(red: 1, green: 0.85, blue: 0.57)
 
     private var tint: Color { profile.accountTint }
+    private var needsSignIn: Bool { profile.antigravityLoginDestination != nil }
+    private var signingIn: Bool { state.antigravitySignInID == profile.id }
 
     var body: some View {
         Button {
@@ -2809,7 +3044,7 @@ struct QuotaTile: View {
                             }
                             Text(error != nil && bucket != nil ? "Last reading"
                                  : bucket?.reset.map { $0 > now ? countdown($0, now) : "Reset passed" }
-                                 ?? (bucket == nil ? "Unavailable" : "No reset"))
+                                 ?? (bucket == nil ? signInStatus : "No reset"))
                                 .font(.caption).foregroundStyle(.white.opacity(0.75)).lineLimit(1)
                         }
                     }
@@ -2821,7 +3056,7 @@ struct QuotaTile: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(profile.name), \(bucket.map { percent($0.remainingFraction) + " left" } ?? "quota unavailable")")
+        .accessibilityLabel("\(profile.name), \(bucket.map { percent($0.remainingFraction) + " left" } ?? signInStatus)")
         .accessibilityValue(isRecommended ? "Recommended" : "")
         .help(isRecommended ? "Recommended now" : "Open account details")
         .accessibilityHint(showsResetBadge && creditCount > 0 ? creditText + " available. Open account details for options." : "Open account details.")
@@ -2831,6 +3066,11 @@ struct QuotaTile: View {
             details = true
             alerts.consumeDestination(destination)
         }
+    }
+
+    private var signInStatus: String {
+        if signingIn { return "Signing in…" }
+        return needsSignIn ? "Sign in" : "Unavailable"
     }
 
     private var detailsView: some View {
@@ -2873,6 +3113,10 @@ struct QuotaTile: View {
                 }
             }
             if creditCount > 0 { resetFooter }
+            if needsSignIn {
+                Divider()
+                signInControls
+            }
             if let resetStatus { Text(resetStatus).foregroundStyle(.secondary) }
             if let error { Text(error).foregroundStyle(.orange) }
         }
@@ -2898,6 +3142,44 @@ struct QuotaTile: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text((profile.email ?? profile.name) + " · This spends one banked credit if a quota window can be reset.")
+        }
+    }
+
+    @ViewBuilder
+    private var signInControls: some View {
+        if signingIn {
+            if let url = state.antigravitySignInURL {
+                Text("Open the link in the browser for \(profile.name), then paste the code Google shows here.")
+                    .foregroundStyle(.secondary)
+                Button(copiedSignInLink ? "Link copied" : "Copy sign-in link") {
+                    NSPasteboard.general.clearContents()
+                    copiedSignInLink = NSPasteboard.general.setString(url.absoluteString, forType: .string)
+                }
+                SecureField("Google authorization code", text: $signInCode)
+                if signInCodeError {
+                    Text("Paste the authorization code shown after sign-in.").foregroundStyle(.orange)
+                }
+                Button("Finish sign-in") {
+                    signInCodeError = !state.submitAntigravitySignInCode(signInCode, profileID: profile.id)
+                    if !signInCodeError { signInCode = "" }
+                }
+                .disabled(signInCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            } else {
+                Text("Waiting for Google sign-in…").foregroundStyle(.secondary)
+            }
+            Button("Cancel sign-in") { state.cancelAntigravitySignIn() }
+        } else {
+            Text("Choose the Google account for \(profile.name).").foregroundStyle(.secondary)
+            HStack {
+                Button("Sign in with Google") { state.signInToAntigravity(profile, anotherBrowser: false) }
+                Button("Use another browser") {
+                    signInCode = ""
+                    signInCodeError = false
+                    copiedSignInLink = false
+                    state.signInToAntigravity(profile, anotherBrowser: true)
+                }
+            }
+            .disabled(state.antigravitySignInID != nil)
         }
     }
 
@@ -3468,7 +3750,7 @@ struct Dashboard: View {
             QuotaRows {
                 ForEach(readings, id: \.0.id) { profile, snapshot, bucket in
                     let alertKey = QuotaWindowKey(profileID: profile.id, group: group, windowID: window ?? "")
-                    QuotaTile(alerts: state.alerts,
+                    QuotaTile(alerts: state.alerts, state: state,
                               alertKey: alertKey,
                               profile: profile, snapshot: snapshot, bucket: bucket, now: now, error: state.errors[profile.id],
                               showsResetBadge: showsResetBadge,
